@@ -29,19 +29,19 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f9567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'asia-docker.pkg.dev'
           username: '_json_key'
           password: '${{ secrets.GOOGLE_CREDENTIALS }}'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f9567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'europe-docker.pkg.dev'
           username: '_json_key'
           password: '${{ secrets.GOOGLE_CREDENTIALS }}'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f9567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'us-docker.pkg.dev'
           username: '_json_key'
