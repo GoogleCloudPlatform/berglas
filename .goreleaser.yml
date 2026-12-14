@@ -122,4 +122,4 @@ checksum:
   algorithm: 'sha512'
 
 release:
-  draft: false
+  disable: true
