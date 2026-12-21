@@ -1,49 +1,205 @@
 name: 'release'
 
+permissions: {}
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: false
+
 on:
   push:
     tags:
       - 'v*'
 
-permissions:
-  contents: 'write'
-  packages: 'write'
-
 jobs:
   release:
     runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
+      id-token: 'write'  # Required for Workload Identity Federation with OSS Exit Gate
     steps:
       - uses: 'docker/setup-qemu-action@53851d14592bedcffcf25ea515637cff71ef929a' # ratchet:docker/setup-qemu-action@v3
 
       - uses: 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' # ratchet:actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: 'actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34' # ratchet:actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'asia-docker.pkg.dev'
           username: '_json_key'
           password: '${{ secrets.GOOGLE_CREDENTIALS }}'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'europe-docker.pkg.dev'
           username: '_json_key'
           password: '${{ secrets.GOOGLE_CREDENTIALS }}'
 
-      - uses: 'docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567' # ratchet:docker/login-action@v3
+      - uses: 'docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9' # ratchet:docker/login-action@v3
         with:
           registry: 'us-docker.pkg.dev'
           username: '_json_key'
           password: '${{ secrets.GOOGLE_CREDENTIALS }}'
 
-      - uses: 'goreleaser/goreleaser-action@9ed2f89a662bf1735a48bc8557fd212fa902bebf' # ratchet:goreleaser/goreleaser-action@v6
+      - name: 'Run GoReleaser (build archives, checksums, and Docker images; GitHub Release handled by OSS Exit Gate)'
+        uses: 'goreleaser/goreleaser-action@9ed2f89a662bf1735a48bc8557fd212fa902bebf' # ratchet:goreleaser/goreleaser-action@v6
         with:
           version: 'latest'
           args: 'release --clean'
         env:
-          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          GITHUB_TOKEN: '${{ github.token }}'
+
+      - name: 'Stage release assets and EXIT_GATE_CHANGELOG'
+        id: 'stage_assets'
+        shell: 'bash'
+        env:
+          TAG_NAME: '${{ github.ref_name }}'
+          GITHUB_REPOSITORY: '${{ github.repository }}'
+        run: |
+          set -euo pipefail
+          umask 077
+          stage_dir="${RUNNER_TEMP}/berglas-stage"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          shopt -s nullglob
+          archives=(dist/*.tar.gz dist/*.zip)
+          checksums=(dist/*_SHA512SUMS)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "ERROR: no release archives found matching dist/*.tar.gz dist/*.zip" >&2
+            exit 1
+          fi
+          if [ "${#checksums[@]}" -eq 0 ]; then
+            echo "ERROR: no checksum file found matching dist/*_SHA512SUMS" >&2
+            exit 1
+          fi
+          for f in "${archives[@]}" "${checksums[@]}"; do
+            if [ -f "${f}" ]; then
+              cp -p "${f}" "${stage_dir}/"
+            fi
+          done
+
+          prev_tag=""
+          if git rev-parse --verify --quiet "HEAD^" >/dev/null; then
+            mapfile -t prev_tags < <(git tag --merged "HEAD^" --list 'v*' --sort=-version:refname)
+            prev_tag="${prev_tags[0]:-}"
+          fi
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "${prev_tag}" ]; then
+              git log --first-parent --pretty=format:'* %s (%h)' "${prev_tag}..HEAD"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev_tag}...${TAG_NAME}"
+            else
+              git log --first-parent -n 50 --pretty=format:'* %s (%h)' HEAD
+              echo ""
+            fi
+          } > "${stage_dir}/EXIT_GATE_CHANGELOG"
+          ls -la "${stage_dir}"
+
+      - name: 'Authenticate to OSS Exit Gate via WIF'
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # ratchet:google-github-actions/auth@v3
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: 'Set up gcloud CLI'
+        uses: 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db' # ratchet:google-github-actions/setup-gcloud@v3
+
+      - name: 'Upload assets to Artifact Registry and trigger OSS Exit Gate release'
+        shell: 'bash'
+        env:
+          TAG_NAME: '${{ github.ref_name }}'
+          RUN_ID: '${{ github.run_id }}'
+          RUN_ATTEMPT: '${{ github.run_attempt }}'
+          AR_PROJECT: 'oss-exit-gate-prod'
+          AR_LOCATION: 'us'
+          AR_REPO: 'berglas--githubreleases'
+          PACKAGE_NAME: 'berglas'
+          MANIFEST_BUCKET: 'gs://oss-exit-gate-prod-projects-bucket/berglas/githubreleases/manifests'
+        run: |
+          set -euo pipefail
+          umask 077
+          stage_dir="${RUNNER_TEMP}/berglas-stage"
+          staging_version="r${RUN_ID}a${RUN_ATTEMPT}"
+          manifest_path="${RUNNER_TEMP}/manifest-${staging_version}.json"
+          trap 'rm -rf "${stage_dir}" "${manifest_path}"' EXIT
+
+          existing_pkg="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --format=json | jq -r --arg pkg "${PACKAGE_NAME}" \
+              '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg)) or (.name | endswith("/packages/" + ($pkg | @uri)))) | .name')"
+
+          if [ -n "${existing_pkg}" ]; then
+            existing_ver="$(gcloud artifacts versions list \
+              --project="${AR_PROJECT}" \
+              --location="${AR_LOCATION}" \
+              --repository="${AR_REPO}" \
+              --package="${PACKAGE_NAME}" \
+              --format=json | jq -r --arg ver "${staging_version}" \
+                '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver)) or (.name | endswith("/versions/" + ($ver | @uri)))) | .name')"
+            if [ -n "${existing_ver}" ]; then
+              gcloud artifacts versions delete "${staging_version}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${PACKAGE_NAME}" \
+                --quiet
+            fi
+          fi
+
+          gcloud artifacts generic upload \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --package="${PACKAGE_NAME}" \
+            --version="${staging_version}" \
+            --source-directory="${stage_dir}"
+
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            is_prerelease=true
+            is_latest=false
+          else
+            is_prerelease=false
+            is_latest=true
+          fi
+
+          jq -n \
+            --arg pkg "${PACKAGE_NAME}" \
+            --arg ver "${staging_version}" \
+            --arg tag "${TAG_NAME}" \
+            --argjson is_draft false \
+            --argjson is_prerelease "${is_prerelease}" \
+            --argjson is_latest "${is_latest}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    { name: $pkg, version: $ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                github_releases: {
+                  name: $tag,
+                  tag: $tag,
+                  is_draft: $is_draft,
+                  is_prerelease: $is_prerelease,
+                  is_latest: $is_latest
+                }
+              }
+            }' > "${manifest_path}"
+
+          gcloud storage cp --if-generation-match=0 \
+            "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${staging_version}.json"
